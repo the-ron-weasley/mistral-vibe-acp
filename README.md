@@ -8,6 +8,37 @@ model catalogue from our earlier hermes-vibe-acp plugin and the stand-in for
 Mistral from [KlementXV/hermes-vibe-cli](https://github.com/KlementXV/hermes-vibe-cli) (both MIT). Needs no change to
 the Hermes core. Tested with Hermes 1.1.1 and Vibe 3.2.7 on Linux.
 
+## What this fork changes
+
+Compared with RaphaelRibes/mistral-vibe-acp 0.3.1. The idea is his and unchanged: Vibe makes the model call, Hermes runs
+the tools. The goal here was to behave in Hermes like any other provider.
+
+| | 0.3.1 | This fork |
+| --- | --- | --- |
+| **Model calls per turn** | Vibe sends the conversation again to title the session | One |
+| **Streaming in Hermes 1.1.1** | Off: Hermes never streams an `acp://` route | On, without a core patch |
+| **Errors** | Plain text | Classified for Hermes (`errors.py`): sign-in, rate limit, spent allowance, context too long, ... |
+| **Images** | Not sent | Sent to models that support them |
+| **Stop button** | The running turn goes on | Ends the turn and everything Vibe started |
+| **Models and limits** | Names from a session, limits built in | Names, context limit, thinking levels and image support live from Vibe's catalogue |
+| **Allowance** | Not shown | Shown in Hermes' account usage |
+| **Token counts** | Zeros when Vibe reports none | Unknown when Vibe reports none |
+| **Hermes profiles** | One Vibe sign-in for all | `VIBE_HOME` per profile |
+| **Conversations on disk** | Left in Vibe's folder | Deleted after each turn |
+| **Unknown model** | Warns and uses Vibe's default | Refused, with the list of offered models |
+| **Vibe's own tools** | The model may keep trying them | Stopped after four refusals |
+
+Given up for this: the provider is called `vibe-acp` instead of `mistral-vibe-acp`, it uses Hermes' own provider modules
+instead of the public `hermes_sdk` only, so it does not meet the rules of the plugin catalogue, and it is tested on
+Linux only.
+
+### Versions
+
+- **1.0.3** Back to the context limit Vibe recommends (400,000 tokens for the 1M models).
+- **1.0.2** Raised that limit to the model's full window. Withdrawn: long conversations use up the allowance faster.
+- **1.0.1** A new sign-in counts at once; models and allowance also work before Vibe has written a `config.toml`.
+- **1.0.0** Everything in the table.
+
 ## How a call runs
 
 1. A warm `vibe-acp` process opens a fresh session. Hermes' tools are listed to it by a small MCP server that can only list.
