@@ -55,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/v1/model-catalog":
             return self.reply(200, {"models": [
-                {"id": MODEL, "label": MODEL, "max_context_length": 1_000_000, "parameters": {"reasoning": LEVELS, "auto_compact_threshold": 400_000},
+                {"id": MODEL, "label": MODEL, "max_context_length": 1_000_000, "parameters": {"reasoning": LEVELS},
                  "capabilities": {"completion_chat": True, "function_calling": True, "vision": True}}]})
         self.server.seen.append(f"GET {path}")
         self.reply(404, {"detail": "not found"})

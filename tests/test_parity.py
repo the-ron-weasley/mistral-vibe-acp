@@ -155,17 +155,6 @@ class ParityTest(base.ClientTest):
         self.assertEqual(len(client._POOL), 1)
         self.assertIn(["session/delete", None, None], self.shown(acp=acp)["log"])
 
-    def test_vibe_compacts_as_late_as_the_model_allows(self):
-        self.addCleanup(client.catalog._use, [])
-        client.catalog._use([
-            {"id": "large", "config": {"provider": "mistral", "max_context_length": 1048576, "auto_compact_threshold": 400000}},
-            {"id": "tiny", "config": {"max_context_length": 40000}}, {"id": "unknown", "config": {}}])
-        self.assertEqual(json.loads(self.shown()["env"]["VIBE_MODELS"]), {
-            "large": {"name": "large", "provider": "mistral", "auto_compact_threshold": 1024576},
-            "tiny": {"name": "tiny", "provider": "mistral", "auto_compact_threshold": 30000}})
-        client.catalog._use([])
-        self.assertNotIn("VIBE_MODELS", self.shown()["env"])  # a new limit needs a new process
-
     def test_a_new_sign_in_counts_at_once(self):
         login = self.dir / "login"
         acp = self.acp("--models", "--needs", str(login))

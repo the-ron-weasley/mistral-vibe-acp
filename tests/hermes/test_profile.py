@@ -77,13 +77,13 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual([(row["id"], row["label"]) for row in rows],
                          [("mistral-large-4-0", "Mistral Large 4"), ("mistral-medium-latest", "Medium")])
         self.assertEqual(self.profile.picker_catalog(True), ["mistral-large-4-0", "mistral-medium-latest"])
-        # Just below the window: Vibe needs the rest for a summary. Hermes compacts before that.
-        self.assertEqual(self.profile.get_model_context_length("mistral-large-4-0"), 1024576)
-        self.assertEqual(self.profile.get_model_context_length("mistral-medium-latest"), 238144)
+        # Vibe shortens a conversation at its own threshold; Hermes has to do it first.
+        self.assertEqual(self.profile.get_model_context_length("mistral-large-4-0"), 400000)
+        self.assertEqual(self.profile.get_model_context_length("mistral-medium-latest"), 262144)
         from agent.models_dev import get_model_capabilities
         large = get_model_capabilities("vibe-acp", "mistral-large-4-0", allow_network=False)
         medium = get_model_capabilities("vibe-acp", "mistral-medium-latest", allow_network=False)
-        self.assertEqual((large.supports_vision, large.supports_tools, large.context_window), (True, True, 1024576))
+        self.assertEqual((large.supports_vision, large.supports_tools, large.context_window), (True, True, 400000))
         self.assertFalse(medium.supports_vision)
         self.assertEqual(self.profile.supported_reasoning_efforts("mistral-medium-latest"), ("none", "high"))
         self.assertEqual(self.profile.setup_reasoning_efforts("mistral-large-4-0"), ("low", "medium", "high"))
@@ -91,7 +91,7 @@ class ProfileTest(unittest.TestCase):
 
     def test_window_is_known_on_the_very_first_start(self):
         self.module.catalog._use([])
-        self.assertEqual(self.profile.get_model_context_length("mistral-large-4-0"), 1024576)
+        self.assertEqual(self.profile.get_model_context_length("mistral-large-4-0"), 400000)
 
     def test_an_outage_is_not_asked_again_at_once(self):
         os.environ["VIBE_ACP_BIN"] = fake_vibe(self.dir, {"ok": False}, 1)
