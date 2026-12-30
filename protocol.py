@@ -519,6 +519,8 @@ class WarmProcess:
         #: Command and arguments it was started with; only an equal request reuses it.
         self.key = key
         self.last_used = time.monotonic()
+        #: The conversation limit Vibe last reported, in tokens.
+        self.limit: int | None = None
         self.inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         self.stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
         self._ids = iter(range(1, 1 << 62))

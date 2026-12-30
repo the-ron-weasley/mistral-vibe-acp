@@ -38,7 +38,10 @@ No longer used: `VIBE_ACP_APPROVAL`, `VIBE_ACP_APPROVAL_ALLOWLIST`, `VIBE_ACP_TO
 
 - **Billing.** Whether these calls count toward the Vibe allowance is Mistral's decision and not guaranteed.
 - **Images.** PNG, JPEG, GIF and WebP, the last eight of a request, when the model supports them.
-- **Context window.** The smaller of the model's window and the point where Vibe would shorten the conversation itself.
+- **Context window.** Read live from Vibe's model catalogue, minus the 24,000 tokens Vibe reserves: 1,024,576 for a
+  1M model. Vibe would by default replace a conversation with its own summary at 400,000; the plugin moves that point
+  up, so only Hermes compacts. Vibe reports the limit it really uses, and a lower one is passed on to Hermes. Long
+  conversations use up the allowance faster; `model.context_length` or `compression.threshold` in Hermes keep them shorter.
 - **Overhead.** Vibe's own system prompt and tools add about 6,500 tokens to each call, mostly read from the cache.
 
 ## Tests

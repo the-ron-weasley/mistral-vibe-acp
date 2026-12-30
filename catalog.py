@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -26,6 +27,8 @@ _LEVEL_NAMES = {"off": "none"}  # Vibe's word, Hermes' word
 _lock = threading.Lock()
 _rows: list[dict[str, Any]] = []
 _read_at: float | None = None
+#: Models for which Vibe reported a lower limit than it was given.
+_observed: dict[str, int] = {}
 #: Hermes keeps a reference to this mapping (``ProviderProfile.model_capabilities``): changed in place only.
 capabilities: dict[str, dict[str, Any]] = {}
 
@@ -71,6 +74,42 @@ def _save(rows: list[dict[str, Any]]) -> None:
         logger.debug("vibe-acp: catalog not saved: %s", exc)
 
 
+def _limit(config: dict[str, Any]) -> int:
+    """The latest point at which Vibe can be told to shorten a conversation, or 0 when the window is unknown.
+
+    Vibe keeps the rest of the window for writing its summary (``threshold_bounds`` in Vibe).
+    """
+    window = config.get("max_context_length")
+    return window - min(24_000, math.ceil(window / 4)) if isinstance(window, int) and window > 0 else 0
+
+
+def raised_limits() -> dict[str, str]:
+    """The setting that moves Vibe's own compaction to ``_limit``, for every known model.
+
+    Vibe would otherwise replace a long conversation with its own summary, at 400,000 tokens for a model that
+    takes 1,048,576, and without telling Hermes. Compacting is up to Hermes, which is told the same limit.
+    """
+    models = {row["id"]: {"name": row["id"], "provider": config.get("provider") or "mistral",
+                          "auto_compact_threshold": limit}
+              for row in _rows if (limit := _limit(config := row.get("config") or {}))}
+    return {"VIBE_MODELS": json.dumps(models, sort_keys=True)} if models else {}
+
+
+def note_limit(model: str, reported: int | None) -> None:
+    """Compare with the limit Vibe reports over ACP after a turn. A lower one counts: Vibe acts on it."""
+    known = capabilities.get(model)
+    limit = next((_limit(row.get("config") or {}) for row in _rows if row["id"] == model), 0)
+    if not known or not limit or not reported:
+        return
+    if reported < limit:
+        if _observed.get(model) != reported:
+            logger.warning("vibe-acp: Vibe shortens conversations with %s at %d tokens, not %d", model, reported, limit)
+        _observed[model] = reported
+    else:
+        _observed.pop(model, None)
+    known["context_window"] = min(limit, reported)
+
+
 def _use(rows: list[dict[str, Any]]) -> None:
     global _rows
     _rows = rows
@@ -78,15 +117,14 @@ def _use(rows: list[dict[str, Any]]) -> None:
     for row in rows:
         config = row.get("config") or {}
         levels = config.get("thinking_levels") or []
-        # Vibe shortens a conversation by itself at its own threshold. Hermes has to see that limit, or Vibe
-        # would rewrite the transcript before Hermes compacts it.
-        limits = [value for value in (config.get("max_context_length"), config.get("auto_compact_threshold"))
-                  if isinstance(value, int) and value > 0]
+        limit = _limit(config)
+        if limit and row["id"] in _observed:
+            limit = min(limit, _observed[row["id"]])
         described[row["id"]] = {
             "supports_tools": True, "supports_vision": bool(config.get("supports_images")),
             "supports_reasoning": bool(levels),
             "reasoning_efforts": [_LEVEL_NAMES.get(level, level) for level in levels],
-            **({"context_window": min(limits)} if limits else {})}
+            **({"context_window": limit} if limit else {})}
     capabilities.update(described)
     for gone in capabilities.keys() - described.keys():
         del capabilities[gone]

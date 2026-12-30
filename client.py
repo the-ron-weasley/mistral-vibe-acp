@@ -29,7 +29,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from . import account
+from . import account, catalog
 from . import protocol as wire
 from .environment import SAVE_DIR, child_env, remove_session, session_store, setting, sweep_sessions
 from .errors import AUTH_REQUIRED, CANCELLED, IMAGES_NOT_SUPPORTED, VibeError
@@ -164,9 +164,9 @@ class VibeACPClient:
         epoch = self._epoch
         return wire.ActivityDeadline(seconds, cancelled=lambda: self._epoch != epoch)
 
-    def _spawn(self) -> subprocess.Popen[str]:
+    def _spawn(self, limits: dict[str, str]) -> subprocess.Popen[str]:
         self._store.mkdir(mode=0o700, parents=True, exist_ok=True)
-        env = {**self._env, **CHILD_SETTINGS, SAVE_DIR: str(self._store)}
+        env = {**self._env, **CHILD_SETTINGS, **limits, SAVE_DIR: str(self._store)}
         try:
             proc = subprocess.Popen(
                 [self._command] + self._args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -265,7 +265,8 @@ class VibeACPClient:
         """A started process from the pool, or a fresh one; ``initialize`` runs once.
         """
         # The environment is part of the key: another profile's login lives in another VIBE_HOME.
-        key = (self._command, tuple(self._args), tuple(sorted(self._env.items())))
+        limits = catalog.raised_limits()
+        key = (self._command, tuple(self._args), tuple(sorted({**self._env, **limits}.items())))
         while True:
             with _POOL_LOCK:
                 warm = next((entry for entry in reversed(_POOL) if entry.key == key), None)
@@ -281,7 +282,7 @@ class VibeACPClient:
             warm.stop()
         _ensure_reaper()
         sweep_sessions(self._store)
-        fresh = wire.WarmProcess(self._spawn(), key)
+        fresh = wire.WarmProcess(self._spawn(limits), key)
         try:
             self._request(fresh, "initialize", wire.INITIALIZE_PARAMS, deadline=deadline)
         except Exception:
@@ -347,6 +348,8 @@ class VibeACPClient:
             if watch is not None and msg.get("method") == "session/update":
                 update = (msg.get("params") or {}).get("update")
                 if isinstance(update, dict):
+                    if update.get("sessionUpdate") == "usage_update" and isinstance(update.get("size"), int):
+                        warm.limit = update["size"]
                     watch.note_event(str(update.get("sessionUpdate") or "").strip(), update)
             if self._handle_server_message(
                 msg, process=warm.proc, on_event=on_event, handoff=handoff,
@@ -633,11 +636,13 @@ class VibeACPClient:
                     # In this order: selecting a model resets the level to that model's default.
                     self._apply_model(warm, session, model, deadline)
                     self._apply_thinking(warm, session, effort, deadline)
+                    warm.limit = None
                     for kind, piece in self._iter_prompt_stream(
                         warm, session["sessionId"], prompt, deadline, toolset,
                     ):
                         emitted = emitted or kind in ("text", "reasoning", "calls")
                         yield kind, piece
+                    catalog.note_limit(model, warm.limit)
                 return
             except Exception as exc:
                 shown = emitted and not replayable

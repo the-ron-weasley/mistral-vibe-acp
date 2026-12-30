@@ -173,6 +173,21 @@ class VibeContract(unittest.TestCase):
                      "PYTHONDONTWRITEBYTECODE": "1"})
         self.assertEqual(done.stdout.split(), ["mistral", "https://api.mistral.ai/v1"], done.stderr[-500:])
 
+    def test_a_long_conversation_goes_out_whole(self):
+        catalog, content = client.catalog, "word " * 420_000  # about 525,000 tokens by Vibe's estimate
+        self.addCleanup(catalog._use, [])
+        self.addCleanup(catalog._observed.clear)
+        row = {"id": mistral.MODEL, "config": {"max_context_length": 1_000_000, "auto_compact_threshold": 400_000}}
+        catalog._use([row])
+        self.ask(lambda body: ([mistral.text("ok")], 0), content=content)
+        self.assertEqual(len(self.server.completions), 1)  # a second one would be Vibe's summary
+        self.assertIn(content.strip(), json.dumps(self.server.completions[0]["messages"]))
+        self.assertEqual(catalog.capabilities[mistral.MODEL]["context_window"], 976_000)
+        # Should Vibe ever ignore the raised limit, its own report corrects what Hermes is told.
+        with mock.patch.object(catalog, "raised_limits", return_value={}):
+            self.ask(lambda body: ([mistral.text("ok")], 0))
+        self.assertEqual(catalog.capabilities[mistral.MODEL]["context_window"], 400_000)
+
     def test_no_conversation_is_left_on_disk(self):
         self.ask(lambda body: ([mistral.text("ok")], 0), content="remember-this-secret")
         with self.assertRaises(errors.VibeError):

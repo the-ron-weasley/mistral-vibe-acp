@@ -1,6 +1,6 @@
 name: vibe-acp
 kind: model-provider
-version: 1.0.1
+version: 1.0.2
 description: Mistral models through the signed-in Vibe CLI over ACP. One model call per request with live streaming; Hermes owns tools, approvals and compaction.
 author: Paddy, on RaphaelRibes/mistral-vibe-acp 0.3.1
 license: MIT
