@@ -7,12 +7,17 @@ independent of core internals. ``client.py`` owns the process and the JSON-RPC s
 
 from __future__ import annotations
 
+import base64
+import binascii
 import collections
 import contextlib
 import json
 import logging
 import os
 import queue
+import re
+import signal
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -22,7 +27,15 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "context": "Context"}
-_PROMPT_PREAMBLE = "You are the model behind Hermes, an agent that runs tools for its user."
+_PROMPT_PREAMBLE = (
+    "You are the model behind Hermes, an agent that runs tools for its user. The System section of the transcript "
+    "below defines who you are, how you answer and in which language; it replaces Vibe's defaults on identity, "
+    "tone, todo lists, skills, plugins and commit messages."
+)
+#: Vibe takes at most this many images per message; older ones are the ones to drop.
+_MAX_IMAGES = 8
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_IMAGE_URL = re.compile(r"data:(image/(?:png|jpeg|gif|webp));base64,(.+)", re.DOTALL)
 INITIALIZE_PARAMS = {
     "protocolVersion": 1,
     "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
@@ -153,13 +166,15 @@ def effective_timeout(timeout: Any) -> float:
     return max((float(v) for v in candidates if isinstance(v, (int, float))), default=_DEFAULT_TIMEOUT_SECONDS)
 
 
-def usage_namespace(usage: Any) -> SimpleNamespace:
+def usage_namespace(usage: Any) -> SimpleNamespace | None:
     """Map an ACP ``PromptResponse.usage`` payload onto the OpenAI usage shape Hermes meters.
 
     ACP reports per-turn deltas (``inputTokens`` / ``outputTokens`` / ``cachedReadTokens``).
-    An agent that sends no usage keeps the zero shape, so a missing block never invents tokens.
+    None when Vibe reported nothing: Hermes then shows "unknown" instead of a free call.
     """
-    source = usage if isinstance(usage, dict) else {}
+    if not isinstance(usage, dict):
+        return None
+    source = usage
 
     def value(*keys: str) -> int:
         for key in keys:
@@ -206,6 +221,48 @@ def _render_calls(message: dict[str, Any]) -> list[str]:
         function = call.get("function") or {}
         rendered.append(f"Assistant called {function.get('name')} [{call.get('id')}]:\n{function.get('arguments') or '{}'}")
     return rendered
+
+
+def _image_block(part: dict[str, Any]) -> dict[str, str] | str:
+    """The ACP block of an OpenAI image part, or why it cannot be sent."""
+    image = part.get("image_url")
+    url = str((image.get("url") if isinstance(image, dict) else image) or "")
+    if not (match := _IMAGE_URL.fullmatch(url)):
+        return "only attached PNG, JPEG, GIF and WebP images can be sent"
+    try:
+        size = len(base64.b64decode(match[2], validate=True))
+    except (binascii.Error, ValueError):
+        return "its data is damaged"
+    if size > _MAX_IMAGE_BYTES:
+        return "it is larger than 10 MB"
+    return {"type": "image", "data": match[2], "mimeType": match[1]}
+
+
+def split_images(messages: list[dict[str, Any]], *, vision: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """The messages with a text marker in place of each image, and the images as ACP blocks.
+
+    Vibe puts all images behind the text of a prompt, so the marker is what ties one to its message.
+    """
+    # By position: the same image object can appear in several messages.
+    found = {(row, column): _image_block(part)
+             for row, message in enumerate(messages)
+             if isinstance(message, dict) and isinstance(message.get("content"), list)
+             for column, part in enumerate(message["content"])
+             if isinstance(part, dict) and part.get("type") == "image_url"}
+    kept = [where for where, block in found.items() if isinstance(block, dict)][-_MAX_IMAGES:] if vision else []
+    shown, blocks = list(messages), []
+    for (row, column), block in found.items():
+        if (row, column) in kept:
+            blocks.append(block)
+            note = f"[Image {len(blocks)}, attached to this message]"
+        else:
+            note = "[Image not sent: {}]".format(
+                block if isinstance(block, str) else "a newer image took its place" if vision
+                else "this model takes no images")
+        content = list(shown[row]["content"])
+        content[column] = {"type": "text", "text": note}
+        shown[row] = {**shown[row], "content": content}
+    return shown, blocks
 
 
 def format_messages_as_prompt(messages: list[dict[str, Any]], tool_instructions: str) -> str:
@@ -364,9 +421,11 @@ class ActivityDeadline:
     emitting without ever finishing (a reasoning loop).
     """
 
-    __slots__ = ("when", "_idle", "_cap")
+    __slots__ = ("when", "_idle", "_cap", "cancelled")
 
-    def __init__(self, base_seconds: float, cap_at: float | None = None) -> None:
+    def __init__(self, base_seconds: float, cap_at: float | None = None, cancelled: Any = None) -> None:
+        #: True once the caller stopped this call; nothing may be sent or retried after that.
+        self.cancelled = cancelled or (lambda: False)
         base = base_seconds if base_seconds and base_seconds > 0 else ACP_IDLE_SECONDS
         self._idle = min(base, ACP_IDLE_SECONDS)
         # A caller asking for less than one idle window keeps the tighter bound (auxiliary
@@ -395,6 +454,21 @@ def expired(deadline: Any) -> bool:
 def touch(deadline: Any) -> None:
     if isinstance(deadline, ActivityDeadline):
         deadline.touch()
+
+
+def stop_process(proc: Any) -> None:
+    """End a child and everything it started. It leads its own process group (``start_new_session``)."""
+    for signum, patience in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 1.0)):
+        if proc.poll() is not None:
+            break
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signum)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(patience)
+    # The pump threads close the other two when they reach the end.
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
 
 
 class ProgressWatch:
@@ -456,23 +530,20 @@ class WarmProcess:
         return self.proc.poll() is None
 
     def _pump_stdout(self) -> None:
-        for line in self.proc.stdout or ():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                self.inbox.put(json.loads(line))
-            except Exception:
-                self.inbox.put({"raw": line})
+        with contextlib.closing(self.proc.stdout) as lines:
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    self.inbox.put(json.loads(line))
+                except ValueError:
+                    self.inbox.put({"raw": line})
 
     def _pump_stderr(self) -> None:
-        for line in self.proc.stderr or ():
-            self.stderr_tail.append(line.rstrip("\n"))
+        with contextlib.closing(self.proc.stderr) as lines:
+            for line in lines:
+                self.stderr_tail.append(line.rstrip("\n"))
 
     def stop(self) -> None:
-        try:
-            self.proc.terminate()
-            self.proc.wait(timeout=2)
-        except Exception:
-            with contextlib.suppress(Exception):
-                self.proc.kill()
+        stop_process(self.proc)

@@ -27,7 +27,7 @@ def _load():
     package.__path__ = [str(ROOT)]
     sys.modules["vibe_under_test"] = package
     modules = []
-    for name in ("environment", "account", "protocol", "tools", "client"):
+    for name in ("errors", "environment", "account", "protocol", "tools", "client"):
         spec = importlib.util.spec_from_file_location(f"vibe_under_test.{name}", ROOT / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
@@ -37,7 +37,7 @@ def _load():
     return modules
 
 
-environment, account, wire, tools, client = _load()
+errors, environment, account, wire, tools, client = _load()
 client._PROMPT_RETRY_BASE = 0.01
 FENCE = "`" * 3
 CALL = '<tool_call>{"id":"x","type":"function","function":{"name":"terminal","arguments":"{}"}}</tool_call>'
@@ -111,8 +111,9 @@ class ClientTest(unittest.TestCase):
 
     def test_session_offers_only_hermes_tools(self):
         shown = json.loads(self.ask({"show": 1}, tools=[TERMINAL, DASHED]).choices[0].message.content)
-        self.assertEqual({k: v for k, v in shown["env"].items() if k.startswith("VIBE_")}, tools.CHILD_SETTINGS)
-        self.assertLessEqual(set(shown["env"]), environment.ALLOWED | set(tools.CHILD_SETTINGS))
+        self.assertEqual({k: v for k, v in shown["env"].items() if k.startswith("VIBE_") and k != environment.SAVE_DIR},
+                         tools.CHILD_SETTINGS)
+        self.assertLessEqual(set(shown["env"]), environment.ALLOWED | {environment.SAVE_DIR, *tools.CHILD_SETTINGS})
         server, = shown["opened"]["mcpServers"]
         requests = [{"id": 1, "method": "tools/list"}, {"id": 2, "method": "tools/call", "params": {"name": "terminal"}}]
         done = subprocess.run([server["command"], *server["args"]], input="\n".join(map(json.dumps, requests)),

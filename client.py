@@ -31,14 +31,13 @@ from typing import Any
 
 from . import account
 from . import protocol as wire
-from .environment import child_env
+from .environment import SAVE_DIR, child_env, remove_session, session_store, setting, sweep_sessions
+from .errors import AUTH_REQUIRED, CANCELLED, IMAGES_NOT_SUPPORTED, VibeError
 from .tools import CHILD_SETTINGS, Handoff, Toolset, empty_workspace
 
 logger = logging.getLogger(__name__)
 
 _HERE = Path(__file__).resolve().parent
-#: ACP JSON-RPC error code meaning "authentication required" (the CLI is not signed in).
-_ACP_AUTH_REQUIRED = -32000
 _COMMAND_ENV = "HERMES_VIBE_ACP_COMMAND"
 _ARGS_ENV = "HERMES_VIBE_ACP_ARGS"
 
@@ -49,7 +48,8 @@ _MAX_WARM = max(1, int(os.getenv("HERMES_VIBE_ACP_WARM_MAX") or 2))
 _POOL_ENABLED = (os.getenv("HERMES_VIBE_ACP_WARM") or "1").strip().lower() not in ("0", "false", "no", "off")
 #: Extra tries after the first when its transport failed transiently (TLS handshake,
 #: connection reset, timeouts). Retries stop at the first non-transient error.
-_PROMPT_RETRIES = max(1, int(os.getenv("HERMES_VIBE_ACP_RETRIES") or 4))
+#: One is enough: Vibe retries the network by itself, and Hermes retries the whole call.
+_PROMPT_RETRIES = max(1, int(os.getenv("HERMES_VIBE_ACP_RETRIES") or 1))
 #: Base seconds between retries; doubled each attempt (jittered up to 1.5x).
 _PROMPT_RETRY_BASE = float(os.getenv("HERMES_VIBE_ACP_RETRY_BASE") or 1.0)
 _EVENT_KINDS = {"agent_message_chunk": "text", "agent_thought_chunk": "reasoning"}
@@ -59,26 +59,9 @@ def _declined(message_id: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": message_id, "result": {"outcome": {"outcome": "cancelled"}}}
 
 
-def _stable_launcher() -> Path:
-    return Path.home() / ".local" / "bin" / "vibe-acp-clean"
-
-
 def launcher() -> str:
-    """The command to spawn: the packaged wrapper that strips Python wiring and keys.
-
-    ``HERMES_VIBE_ACP_COMMAND`` wins (an operator pointing at a custom build). Otherwise the
-    wrapper that ships beside this file is used, falling back to a copy in ``~/.local/bin``
-    from an older manual install. The wrapper resolves ``vibe-acp`` itself, so no absolute
-    path to the CLI is baked in here.
-    """
-    override = (os.getenv(_COMMAND_ENV) or "").strip()
-    if override:
-        return override
-    packaged = _HERE / "bin" / "vibe-acp-clean"
-    if packaged.is_file():
-        return str(packaged)
-    stable = _stable_launcher()
-    return str(stable) if stable.is_file() else "vibe-acp"
+    """The command to spawn: ``HERMES_VIBE_ACP_COMMAND``, else the wrapper beside this file, which finds Vibe."""
+    return setting(_COMMAND_ENV) or str(_HERE / "bin" / "vibe-acp-clean")
 
 
 # Warm children live at module scope: Hermes builds a fresh client for each model call
@@ -151,6 +134,10 @@ class VibeACPClient:
         self._select_model = select_model
         self._timeout_cap = timeout_cap
         self._command = acp_command or command or launcher()
+        # Read here, in the context of the profile the client is built for; a call may run in another thread.
+        self._env = child_env()
+        self._store = session_store(self._env)
+        self._epoch = 0
         override = (os.getenv(_ARGS_ENV) or "").strip()
         self._args = list(acp_args or args or (shlex.split(override) if override else []))
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
@@ -160,30 +147,31 @@ class VibeACPClient:
 
     # -- lifecycle ---------------------------------------------------------
 
-    @staticmethod
-    def _terminate_process(proc: subprocess.Popen[str]) -> None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            with contextlib.suppress(Exception):
-                proc.kill()
+    def cancel(self) -> None:
+        """Stop the running calls now. Hermes calls this for its Stop button and its stalled-call watchdog."""
+        with self._active_process_lock:
+            self._epoch += 1
+            procs, self._active_processes = tuple(self._active_processes), set()
+        for proc in procs:
+            wire.stop_process(proc)
 
     def close(self) -> None:
         """Close this instance only; pooled children belong to the next client."""
-        with self._active_process_lock:
-            procs, self._active_processes = tuple(self._active_processes), set()
         self.is_closed = True
-        for proc in procs:
-            self._terminate_process(proc)
+        self.cancel()
+
+    def _deadline(self, seconds: float) -> wire.ActivityDeadline:
+        epoch = self._epoch
+        return wire.ActivityDeadline(seconds, cancelled=lambda: self._epoch != epoch)
 
     def _spawn(self) -> subprocess.Popen[str]:
-        env = {**child_env(), **CHILD_SETTINGS}
+        self._store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env = {**self._env, **CHILD_SETTINGS, SAVE_DIR: str(self._store)}
         try:
             proc = subprocess.Popen(
                 [self._command] + self._args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                cwd=empty_workspace(), env=env,
+                cwd=empty_workspace(), env=env, start_new_session=True,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
@@ -199,13 +187,13 @@ class VibeACPClient:
     # -- JSON-RPC plumbing -------------------------------------------------
 
     @staticmethod
-    def _request_error(method: str, err: Any) -> str:
-        message = (err.get("message") if isinstance(err, dict) else None) or err
-        text = f"Mistral Vibe (ACP) {method} failed: {message}"
-        if isinstance(err, dict) and err.get("code") == _ACP_AUTH_REQUIRED:
+    def _request_error(method: str, err: Any) -> VibeError:
+        err = err if isinstance(err, dict) else {"message": err}
+        code, text = err.get("code"), f"Mistral Vibe (ACP) {method} failed: {err.get('message') or err}"
+        if code == AUTH_REQUIRED:
             account.note(False)
-            return f"{text} {VibeACPClient.auth_required_hint}"
-        return text
+            text = f"{text} {VibeACPClient.auth_required_hint}"
+        return VibeError(text, code=code, data=err.get("data"))
 
     def _early_exit_error(self, stderr_text: str) -> str | None:
         """A sign-in hint when the CLI died because nobody is signed in."""
@@ -258,7 +246,7 @@ class VibeACPClient:
     def sign_in_status(self, *, timeout_seconds: float = 30.0) -> bool:
         """Ask Vibe whether an account is signed in (no session, no inference)."""
         self.is_closed = False
-        deadline = wire.ActivityDeadline(timeout_seconds)
+        deadline = self._deadline(timeout_seconds)
         warm = self._acquire_warm(deadline)
         try:
             answer = self._request(warm, "_auth/status", {}, deadline=deadline) or {}
@@ -273,7 +261,8 @@ class VibeACPClient:
     def _acquire_warm(self, deadline: Any) -> wire.WarmProcess:
         """A started process from the pool, or a fresh one; ``initialize`` runs once.
         """
-        key = (self._command, tuple(self._args))
+        # The environment is part of the key: another profile's login lives in another VIBE_HOME.
+        key = (self._command, tuple(self._args), tuple(sorted(self._env.items())))
         while True:
             with _POOL_LOCK:
                 warm = next((entry for entry in reversed(_POOL) if entry.key == key), None)
@@ -288,6 +277,7 @@ class VibeACPClient:
                 return warm
             warm.stop()
         _ensure_reaper()
+        sweep_sessions(self._store)
         fresh = wire.WarmProcess(self._spawn(), key)
         try:
             self._request(fresh, "initialize", wire.INITIALIZE_PARAMS, deadline=deadline)
@@ -314,7 +304,7 @@ class VibeACPClient:
             old.stop()
 
     def _discard_warm(self, warm: wire.WarmProcess) -> None:
-        self._terminate_process(warm.proc)
+        wire.stop_process(warm.proc)
         with self._active_process_lock:
             self._active_processes.discard(warm.proc)
 
@@ -333,10 +323,15 @@ class VibeACPClient:
         request_id = warm.next_id()
         self._send(warm, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         while not wire.expired(deadline):
+            if deadline.cancelled():
+                raise VibeError(CANCELLED, reason="timeout")
             if warm.proc.poll() is not None:
                 break
             if handoff is not None and handoff.ready():
                 self._stop_turn(warm, params["sessionId"], handoff)
+            if handoff is not None and handoff.stuck():
+                raise VibeError(f"{self.label}: the model kept calling Vibe's own tools, which are switched off.",
+                                reason="server_error")
             try:
                 msg = warm.inbox.get(timeout=0.1)
             except queue.Empty:
@@ -355,8 +350,10 @@ class VibeACPClient:
             ) or msg.get("id") != request_id:
                 continue
             if "error" in msg:
-                raise RuntimeError(self._request_error(method, msg.get("error") or {}))
+                raise self._request_error(method, msg.get("error") or {})
             return msg.get("result")
+        if deadline.cancelled():
+            raise VibeError(CANCELLED, reason="timeout")
         self._raise_exit(warm, method)
 
     def _stop_turn(self, warm: wire.WarmProcess, session_id: str, handoff: Handoff) -> None:
@@ -370,7 +367,7 @@ class VibeACPClient:
         if warm.proc.poll() is not None:
             stderr_text = "\n".join(warm.stderr_tail).strip()
             if (vendor_error := self._early_exit_error(stderr_text)) is not None:
-                raise RuntimeError(vendor_error)
+                raise VibeError(vendor_error, reason="auth")
             raise RuntimeError(
                 f"{self.label} process exited early: {stderr_text or f'exit code {warm.proc.returncode}'}"
             )
@@ -384,30 +381,42 @@ class VibeACPClient:
 
         Without a ``toolset`` the session only reads what Vibe advertises and takes no prompt.
         """
-        reusable = True
+        session, clean = {}, False
         warm = self._acquire_warm(deadline)
         try:
             try:
                 session = self._new_session(warm, deadline, toolset)
-            except RuntimeError:
-                if self.is_closed:
+            except VibeError:
+                raise
+            except (RuntimeError, TimeoutError):
+                if deadline.cancelled():
                     raise
                 # The pooled process may have died between calls; one retry on a fresh child.
                 self._discard_warm(warm)
                 warm = self._acquire_warm(deadline)
                 session = self._new_session(warm, deadline, toolset)
             yield session, warm
-            # Ends the session's tool list process too; the child itself stays warm.
-            self._request(warm, "session/close", {"sessionId": session["sessionId"]}, deadline=deadline)
-        except BaseException:
-            # A failed or cancelled turn can leave the child mid-stream: never reuse it.
-            reusable = False
+            clean = True
+        except VibeError as exc:
+            # An error Vibe reported itself ended the turn properly. Anything else can leave the child in the
+            # middle of a turn: never reuse it.
+            clean = exc.code is not None
             raise
         finally:
-            if reusable:
+            session_id = str(session.get("sessionId") or "")
+            if clean and session_id:
+                # Ends the session's tool list process too, and removes the copy of the conversation that Vibe
+                # keeps on disk; the child itself stays warm.
+                try:
+                    self._request(warm, "session/delete", {"sessionId": session_id}, deadline=self._deadline(10))
+                except (RuntimeError, TimeoutError) as exc:
+                    logger.debug("%s: session not deleted: %s", self.label, exc)
+                    clean = False
+            if clean:
                 self._release_warm(warm)
             else:
                 self._discard_warm(warm)
+                remove_session(self._store, session_id)
 
     def _new_session(self, warm: wire.WarmProcess, deadline: Any, toolset: Toolset | None) -> dict[str, Any]:
         session = self._request(
@@ -437,23 +446,24 @@ class VibeACPClient:
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
         """Return the models this account may select, from a short-lived session (no inference)."""
         self.is_closed = False
-        with self._session(wire.ActivityDeadline(timeout_seconds)) as (session, _):
+        with self._session(self._deadline(timeout_seconds)) as (session, _):
             return wire.session_model_ids(session)
 
     def _apply_model(self, warm: wire.WarmProcess, session: dict[str, Any], model: str, deadline: Any) -> None:
         if not self._select_model or not model or model == self.placeholder_model:
             return
-        try:
-            selection = wire.model_selection_request(session, model, placeholder=self.placeholder_model)
-            if selection is None:
-                logger.warning("%s does not offer model %r; using the session default.", self.label, model)
-            elif not wire.already_set(session, selection[1]):
-                self._request(warm, selection[0], selection[1], deadline=deadline)
-        # Vendor ``session/new`` payload drift (a non-list ``configOptions``) raises
-        # TypeError/AttributeError in the parsers; model choice degrades to the default.
-        except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
-            logger.warning("%s model selection for %r failed; continuing with the session default: %s",
-                           self.label, model, exc)
+        offered = wire.session_model_ids(session)
+        if not offered:
+            return
+        selection = wire.model_selection_request(session, model, placeholder=self.placeholder_model)
+        if selection is None:
+            raise VibeError(f"{self.label} does not offer the model {model!r}. Offered: {', '.join(offered)}.",
+                            reason="model_not_found")
+        if not wire.already_set(session, selection[1]):
+            answer = self._request(warm, selection[0], selection[1], deadline=deadline) or {}
+            # The levels Vibe offers next are those of the new model.
+            if answer.get("configOptions"):
+                session["configOptions"] = answer["configOptions"]
 
     def _apply_thinking(self, warm: wire.WarmProcess, session: dict[str, Any], effort: str, deadline: Any) -> None:
         """Select ``effort`` through the agent's thinking option, if it offers one."""
@@ -468,7 +478,9 @@ class VibeACPClient:
             self._request(warm, "session/set_config_option", params, deadline=deadline)
             wire.debug(f"asked {effort!r}; sent {level!r}")
         # Same degradation policy as the model choice: a refused level must not fail the turn.
-        except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
+        except VibeError as exc:
+            if exc.reason:
+                raise
             logger.warning("%s could not apply thinking level %r: %s", self.label, level, exc)
 
     # -- completions -------------------------------------------------------
@@ -484,8 +496,13 @@ class VibeACPClient:
         """
         effort = wire.requested_effort(reasoning_effort, extra_body)
         wire.debug(f"arrived: model={model!r} stream={stream!r} effort={effort!r}")
-        events = self._turn(model=str(model or "").strip(), messages=messages, timeout=timeout, effort=effort,
-                            replayable=not stream, toolset=Toolset(tools, tool_choice))
+        seconds = wire.effective_timeout(timeout)
+        if self._timeout_cap is not None:
+            seconds = min(seconds, self._timeout_cap)
+        # One budget for the whole turn, shared by its attempts, and taken now: a stop that comes before the
+        # first chunk is read still counts.
+        events = self._turn(model=str(model or "").strip(), messages=messages, effort=effort,
+                            replayable=not stream, toolset=Toolset(tools, tool_choice), deadline=self._deadline(seconds))
         label_model = model or self.placeholder_model
         return self._chunks(events, label_model) if stream else self._completion(events, label_model)
 
@@ -496,6 +513,8 @@ class VibeACPClient:
         for kind, piece in events:
             if kind == "text":
                 yield wire.text_chunk(piece, model)
+            elif kind == "stop":
+                finish = piece
             elif kind == "calls":
                 finish = "tool_calls"
                 yield wire.tool_calls_chunk(piece, model)
@@ -511,12 +530,14 @@ class VibeACPClient:
     def _completion(events: Any, model: str) -> Any:
         """The same turn collected into one response."""
         parts: dict[str, list[str]] = {"text": [], "reasoning": []}
-        usage, calls = None, []
+        usage, calls, finish = None, [], "stop"
         for kind, piece in events:
             if kind == "restart":
                 parts = {"text": [], "reasoning": []}
             elif kind == "usage":
                 usage = piece
+            elif kind == "stop":
+                finish = piece
             elif kind == "calls":
                 calls = wire.tool_calls(piece)
             elif kind in parts:
@@ -527,19 +548,19 @@ class VibeACPClient:
             reasoning_content=reasoning, reasoning_details=None,
         )
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if calls else "stop")],
+            choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if calls else finish)],
             usage=wire.usage_namespace(usage), model=model,
         )
 
     # -- streaming ---------------------------------------------------------
 
     def _iter_prompt_stream(
-        self, warm: wire.WarmProcess, session_id: str, prompt_text: str, deadline: Any, toolset: Toolset,
+        self, warm: wire.WarmProcess, session_id: str, prompt: list[dict[str, str]], deadline: Any, toolset: Toolset,
     ):
         """Yield ``("text"|"reasoning", piece)`` or ``("keepalive", "")`` as they land, then calls and usage."""
         handoff = Handoff(toolset)
         sink: list[tuple[str, str]] = []
-        params = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]}
+        params = {"sessionId": session_id, "prompt": prompt}
 
         # The pump blocks while it waits; drain ``sink`` between messages by driving the
         # request from a worker thread so the caller can yield as chunks land.
@@ -580,10 +601,12 @@ class VibeACPClient:
         if calls := handoff.calls():
             yield ("calls", calls)
         response = result.get("value")
+        if isinstance(response, dict) and response.get("stopReason") == "max_tokens":
+            yield ("stop", "length")
         yield ("usage", response.get("usage") if isinstance(response, dict) else None)
 
-    def _turn(self, *, model: str, messages: Any, timeout: Any, effort: str, replayable: bool,
-              toolset: Toolset):
+    def _turn(self, *, model: str, messages: Any, effort: str, replayable: bool,
+              toolset: Toolset, deadline: Any):
         """Yield the events of one turn, retrying transient transport failures on a fresh process.
 
         Every retry is a new model call under the plan, so an error that is not transient is
@@ -591,13 +614,11 @@ class VibeACPClient:
         (``replayable``) starts over after a ``("restart", "")`` event.
         """
         self.is_closed = False
-        prompt_text = wire.format_messages_as_prompt(messages or [], toolset.instructions())
-        seconds = wire.effective_timeout(timeout)
-        if self._timeout_cap is not None:
-            seconds = min(seconds, self._timeout_cap)
-        # One budget for the whole turn: the attempts share the cap instead of each getting a
-        # fresh one.
-        deadline = wire.ActivityDeadline(seconds)
+        def prompt_blocks(vision: bool) -> list[dict[str, str]]:
+            shown, images = wire.split_images(messages or [], vision=vision)
+            return [{"type": "text", "text": wire.format_messages_as_prompt(shown, toolset.instructions())}, *images]
+
+        prompt = prompt_blocks(True)
         attempts = 0
         delay = _PROMPT_RETRY_BASE
         while True:
@@ -609,14 +630,18 @@ class VibeACPClient:
                     self._apply_model(warm, session, model, deadline)
                     self._apply_thinking(warm, session, effort, deadline)
                     for kind, piece in self._iter_prompt_stream(
-                        warm, session["sessionId"], prompt_text, deadline, toolset,
+                        warm, session["sessionId"], prompt, deadline, toolset,
                     ):
                         emitted = emitted or kind in ("text", "reasoning", "calls")
                         yield kind, piece
                 return
             except Exception as exc:
                 shown = emitted and not replayable
-                if self.is_closed or shown or wire.expired(deadline) or not wire.is_transient(exc):
+                if getattr(exc, "code", None) == IMAGES_NOT_SUPPORTED and len(prompt) > 1:
+                    # Vibe refused before any model call: the same request with a note in place of each image.
+                    prompt = prompt_blocks(False)
+                    continue
+                if deadline.cancelled() or shown or wire.expired(deadline) or not wire.is_transient(exc):
                     raise
                 if attempts > _PROMPT_RETRIES:
                     raise RuntimeError(f"{self.label}: {wire.exhausted_message(attempts, exc)}") from exc

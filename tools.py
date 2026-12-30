@@ -36,7 +36,16 @@ CHILD_SETTINGS = {
     "VIBE_BYPASS_TOOL_PERMISSIONS": "false",
     "VIBE_DEFAULT_APPROVAL_POLICY": "ask",
     "VIBE_INCLUDE_PROJECT_CONTEXT": "false",
+    # Vibe would send the whole conversation a second time after each turn, only to name the session.
+    "VIBE_SESSION_LOGGING__GENERATE_TITLES": "false",
+    "VIBE_ENABLE_TELEMETRY": "false",
+    "VIBE_ENABLE_UPDATE_CHECKS": "false",
+    "VIBE_SYSTEM_PROMPT_ID": "minimal",
 }
+#: Vibe's own functions that only lead to a Hermes tool; the others are refused.
+_HARMLESS = frozenset({"run_typescript", "search_tool_functions"})
+#: A model that keeps calling refused functions spends one model call each time.
+_MAX_REFUSED = 4
 
 _NO_TOOLS = "No tool is available for this request: every function you can see is disabled. Answer with text only."
 _POLICY = (
@@ -136,6 +145,7 @@ class Handoff:
         self._last = 0.0
         #: Permission requests left unanswered until the turn is stopped.
         self.held: list[Any] = []
+        self._refused: set[str] = set()
         self.stopped = False
 
     def note(self, update: dict[str, Any]) -> None:
@@ -145,7 +155,10 @@ class Handoff:
         if self.stopped or not call_id:
             return
         if kind == "tool_call":
-            name = self._toolset.hermes_name(str((update.get("_meta") or {}).get("tool_name") or ""))
+            vibe_name = str((update.get("_meta") or {}).get("tool_name") or "")
+            name = self._toolset.hermes_name(vibe_name)
+            if not name and vibe_name not in _HARMLESS:
+                self._refused.add(call_id)
             if name:
                 self._calls[call_id] = {"name": name, "arguments": arguments or {}}
                 self._last = time.monotonic()
@@ -154,6 +167,9 @@ class Handoff:
 
     def owns(self, params: dict[str, Any]) -> bool:
         return not self.stopped and (params.get("toolCall") or {}).get("toolCallId") in self._calls
+
+    def stuck(self) -> bool:
+        return not self._calls and len(self._refused) > _MAX_REFUSED
 
     def ready(self) -> bool:
         return bool(self._calls) and not self.stopped and time.monotonic() - self._last >= _SETTLE_SECONDS

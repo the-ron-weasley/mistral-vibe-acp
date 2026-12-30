@@ -1,110 +1,70 @@
-"""Mistral models through Mistral's own Vibe agent, over ACP (``vibe-acp``).
+"""Hermes model provider ``vibe-acp``: Mistral models through Mistral's own Vibe agent, over ACP.
 
-Hermes spawns Mistral's ``vibe-acp`` CLI, opens a session, selects the requested model and
-sends the conversation as one prompt. Because the model request is made by Mistral's own
-client, usage draws the signed-in plan's Vibe allowance rather than API credits. Mistral
-support confirmed that property on 2026-11-25 (see
-https://github.com/huaxel/pi-vibe-acp/blob/main/docs/metering.md). **Coverage is not
-guaranteed by Mistral and may bill as pay-as-you-go.** You supply no API key: the
-credential is the one Vibe saved at sign-in, and this plugin never reads it.
+One Hermes model call is one Vibe turn with one model call. Hermes keeps its agent loop, its tools, its approvals
+(``approvals.mode``, Smart Approvals included) and its compaction; Vibe signs in and calls Mistral. See README.md.
 
-Two gaps in Hermes' generic ACP transport had to be closed here:
-
-* ``vibe-acp`` advertises a ``thinking`` session config option (category ``thought_level``).
-  Hermes forwards a provider's reasoning level only through
-  ``ProviderProfile.build_api_kwargs_extras``, so the default profile drops it and Vibe keeps
-  its own default (``max``, the most expensive setting). This profile returns the level as a
-  top-level ``reasoning_effort`` kwarg and the client applies it with
-  ``session/set_config_option`` right before the prompt.
-* The stock client spawns a process, runs ``initialize`` and ``session/new``, then kills it:
-  ~3.5 s of setup per model call, paid again on every tool round trip. ``client.py`` keeps
-  the process warm: one spawn plus ``initialize`` for the whole session, then only
-  ``session/new`` per call (0.18 s warm against 0.82 s cold on the author's machine).
-
-Packaging rules this module follows (catalog admission):
-
-* only public ``hermes_sdk`` imports, no Hermes core modules;
-* ``plugin = hermes_sdk.Plugin()`` with ``plugin.model_provider(...)``, not ``register(ctx)``;
-* Vibe's own tools are off; Hermes runs every tool call under its own approvals (``tools.py``);
-* no self-updater, no bundled binary, no credential file access.
+Built on RaphaelRibes/mistral-vibe-acp 0.3.1 (MIT).
 """
 
 from __future__ import annotations
 
-import logging
-import os
-import time
+import math
+from datetime import UTC, datetime
 from typing import Any
 
-import hermes_sdk
-from hermes_sdk.providers import ProviderProfile
+from providers import register_provider
+from providers.base import ProviderProfile
 
-from . import account
+from . import account, catalog
 from .client import VibeACPClient, launcher
+from .environment import child_env
+from .errors import classify_api_error
 from .protocol import effort_from
 
-logger = logging.getLogger(__name__)
-
-#: Fallback list mirroring `vibe-acp` session/new on 2026-12-25 (Vibe 3.2.x); the live
-#: session advertisement wins whenever discovery succeeds.
-_MODELS = (
-    "mistral-large-4-0",
-    "mistral-5-0-flash",
-    "mistral-5-0-nano",
-    "zai-glm-5-3",
-    "zai-glm-5-3-flash",
-    "deepseek-v4-1-flash-1017",
-)
-
-# Every model Vibe serves here exposes thinking levels (Vibe's catalog: large =
-# low/medium/high, glm = low/high/max, deepseek = none/low/high/max), so Hermes may offer an
-# effort for them instead of hiding it.
-_MODEL_CAPS: dict[str, dict[str, Any]] = {
-    # Windows from Vibe's own model catalog (max_context_length), read on 2026-12-25.
-    "mistral-large-4-0": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-    "mistral-5-0-flash": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-    "mistral-5-0-nano": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-    "zai-glm-5-3": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-    "zai-glm-5-3-flash": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-    "deepseek-v4-1-flash-1017": {"context_window": 1_048_576, "supports_tools": True, "supports_reasoning": True},
-}
-
-_FETCH_TTL_SECONDS = 600.0
-#: How long Vibe gets to download the account's models when its first list is shorter than ours.
-_SHORT_LIST_SECONDS = 3.0
-_fetch_cache: tuple[float, list[str] | None] = (0.0, None)
+#: Until Vibe answered once (its catalog of 2026-12-30).
+_FIRST_MODELS = ("mistral-large-4-0", "mistral-5-0-flash", "mistral-5-0-nano", "mistral-medium-latest", "zai-glm-5-3",
+                 "zai-glm-5-3-flash", "deepseek-v4-1-flash-1017")
+#: Not ``acp://``: Hermes never streams such a route.
+_BASE_URL = "process://vibe-acp"
 
 
 class VibeACPProfile(ProviderProfile):
-    """The registered profile: identity, aliases, thinking forwarding and the client factory."""
-
-    def build_api_kwargs_extras(
-        self, *, reasoning_config: dict | None = None, **context: Any
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Forward Hermes' reasoning level as a top level ``reasoning_effort`` kwarg.
-
-        Without this hook the transport drops the effort entirely (its default is
-        ``({}, {})``), so ``--reasoning`` and per-model overrides never reached the client and
-        Vibe silently kept its own default, ``max``.
-        """
-        if not isinstance(reasoning_config, dict):
-            return {}, {}
-        if reasoning_config.get("enabled") is False:
-            return {}, {"reasoning_effort": "off"}
-        effort = effort_from(reasoning_config)
-        return ({}, {"reasoning_effort": effort}) if effort else ({}, {})
-
     def create_client(self, **client_kwargs: Any) -> Any:
-        """Build the ACP client; ``HERMES_VIBE_ACP_COMMAND`` still wins over the launcher."""
-        if not os.getenv("HERMES_VIBE_ACP_COMMAND"):
-            client_kwargs["command"] = launcher()
+        client_kwargs["command"] = launcher()
+        client_kwargs["args"] = None
         return VibeACPClient(**client_kwargs)
 
+    def build_api_kwargs_extras(self, *, reasoning_config: dict | None = None,
+                                **context: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not isinstance(reasoning_config, dict):
+            return {}, {}
+        effort = "off" if reasoning_config.get("enabled") is False else effort_from(reasoning_config)
+        return {}, ({"reasoning_effort": effort} if effort else {})
+
+    # -- models ------------------------------------------------------------------------
+
+    def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
+        return [{key: row[key] for key in ("id", "label", "note") if row.get(key)} for row in catalog.rows()] or None
+
+    def fetch_models(self, **kwargs: Any) -> list[str] | None:
+        return [row["id"] for row in catalog.rows()] or None
+
+    def invalidate_catalog_cache(self) -> None:
+        catalog.forget()
+
+    def get_model_context_length(self, model: str) -> int | None:
+        return catalog.capabilities.get(model, {}).get("context_window")
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        known = catalog.capabilities.get(model or "")
+        return tuple(known["reasoning_efforts"]) if known else None
+
+    # -- account -----------------------------------------------------------------------
+
     def setup_status(self, **kwargs: Any) -> dict[str, Any]:
-        """Ask Vibe whether an account is signed in. ``hermes model`` signs in and asks again."""
-        del kwargs
-        status = {"available": True, "logged_in": False, "plan": None, "login_command": [launcher(), *_login_args()]}
-        client = VibeACPClient(command=launcher(), base_url=self.base_url)
+        """Ask Vibe whether an account is signed in (no session, no model call)."""
+        status = {"available": True, "logged_in": False, "plan": None, "login_command": [launcher(), "login"]}
+        client = self.create_client()
         try:
             status["logged_in"] = client.sign_in_status()
             status["detail"] = "Signed in to Mistral" if status["logged_in"] else "Not signed in to Mistral"
@@ -116,9 +76,12 @@ class VibeACPProfile(ProviderProfile):
         return status
 
     def external_auth_evidence(self) -> tuple[bool, str | None]:
-        """The last status Vibe gave, without waiting for a process; unverified until the first answer."""
         known = account.last_known(self.setup_status)
         return bool(known), "Vibe sign-in" if known else None
+
+    def login_env(self) -> dict[str, str]:
+        env = child_env()
+        return {name: env[name] for name in ("VIBE_HOME", "HERMES_VIBE_ACP_BIN") if name in env}
 
     def missing_credentials_hint(self) -> str:
         return VibeACPClient.auth_required_hint
@@ -126,72 +89,57 @@ class VibeACPProfile(ProviderProfile):
     def missing_command_hint(self) -> str:
         return VibeACPClient.missing_command_hint
 
-    def fetch_models(
-        self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 60.0
-    ) -> list[str] | None:
-        """Ask `vibe-acp` for the models this account can select (no inference)."""
-        global _fetch_cache
-        cached_at, cached = _fetch_cache
-        if cached and (time.time() - cached_at) < _FETCH_TTL_SECONDS:
-            return list(cached)
-        try:
-            client = VibeACPClient(command=launcher(), base_url=self.base_url)
-            try:
-                models = client.list_models(timeout_seconds=timeout)
-                if len(models) < len(_MODELS):
-                    # Right after a first sign-in Vibe lists its built-in models until it has the account's own.
-                    time.sleep(_SHORT_LIST_SECONDS)
-                    models = client.list_models(timeout_seconds=timeout)
-            finally:
-                client.close()
-        except Exception:
-            logger.debug("vibe-acp model discovery failed; using the fallback list", exc_info=True)
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None) -> Any:
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+        budget = catalog.usage()
+        used = (budget or {}).get("used_percent")
+        if not isinstance(used, (int, float)) or not math.isfinite(used) or used < 0:
             return None
-        if models:
-            _fetch_cache = (time.time(), list(models))
-        return models or None
+        try:
+            reset_at = datetime.fromisoformat(str(budget.get("reset_at")))
+            reset_at = reset_at if reset_at.tzinfo else reset_at.replace(tzinfo=UTC)
+        except ValueError:
+            reset_at = None
+        return AccountUsageSnapshot(
+            provider=self.name, source="vibe_billing_api", fetched_at=datetime.now(UTC), title="Vibe plan usage",
+            plan=str(budget.get("plan") or "")[:120] or None,
+            windows=(AccountUsageWindow(label="Monthly Vibe budget", used_percent=float(used), reset_at=reset_at),),
+            details=("Pay-as-you-go is on: usage past 100% is billed.",) if budget.get("payg_enabled") else ())
+
+    def account_usage_policy(self) -> dict[str, Any]:
+        return {"fetch_mode": "on_demand", "display_mode": "persistent", "precision": 1, "warn_used_percent": 80.0,
+                "danger_used_percent": 95.0, "show_in_status": True, "show_unavailable": True,
+                "summary_label": "Vibe monthly budget"}
 
 
-def _login_args() -> tuple[str, ...]:
-    """Our launcher's browser sign-in; a command the user chose only knows Vibe's own ``--setup``."""
-    return ("--setup",) if os.getenv("HERMES_VIBE_ACP_COMMAND") else ("login",)
+def _setup_levels(model: str) -> tuple[str, ...] | None:
+    known = catalog.capabilities.get(model)
+    return tuple(level for level in known["reasoning_efforts"] if level != "none") if known else None
 
 
-def _profile(services: hermes_sdk.ModelServices) -> ProviderProfile:
-    """Build the profile for this model-provider package (the SDK entry point)."""
-    del services  # this package stores nothing and reads no declared secret
-    return VibeACPProfile(
-        name="mistral-vibe-acp",
-        aliases=("vibe-acp", "vibe-acp-agent"),
-        display_name="Mistral Vibe (ACP, plan)",
-        description=(
-            "Mistral models through the signed-in Vibe client. Subscription coverage is not "
-            "guaranteed and may bill as pay-as-you-go."
-        ),
-        signup_url="https://chat.mistral.ai/code/extensions",
-        base_url="acp://vibe",
-        auth_type="external_process",
-        process_command=launcher(),
-        process_args=(),
-        process_command_env_vars=("HERMES_VIBE_ACP_COMMAND",),
-        process_args_env_var="HERMES_VIBE_ACP_ARGS",
-        login_args=_login_args(),
-        fallback_models=_MODELS,
-        # Opts this ACP transport into streaming: the client implements real chunk delivery in
-        # ``create(stream=True)``, and ``_should_stream`` only lifts its ACP block for a
-        # profile that declares it.
-        supports_streaming=True,
-        model_aliases={
-            "large": "mistral-large-4-0",
-            "flash": "mistral-5-0-flash",
-            "nano": "mistral-5-0-nano",
-            "glm": "zai-glm-5-3",
-            "glm-flash": "zai-glm-5-3-flash",
-            "deepseek": "deepseek-v4-1-flash-1017",
-        },
-        model_capabilities=_MODEL_CAPS,
-    )
-
-
-plugin = hermes_sdk.Plugin()
-plugin.model_provider(_profile)
+_known = catalog.load_saved()
+profile = VibeACPProfile(
+    name="vibe-acp",
+    display_name="Mistral Vibe (ACP)",
+    description="Mistral models through your signed-in Vibe; Hermes runs the tools. Coverage by the Vibe plan is "
+                "Mistral's decision.",
+    auth_type="external_process",
+    base_url=_BASE_URL,
+    env_vars=(),
+    process_command=launcher(),
+    process_args=(),
+    login_args=("login",),
+    supports_streaming=True,
+    supports_health_check=False,
+    fallback_models=tuple(_known) or _FIRST_MODELS,
+    model_aliases={"large": "mistral-large-4-0", "flash": "mistral-5-0-flash", "nano": "mistral-5-0-nano",
+                   "glm": "zai-glm-5-3", "glm-flash": "zai-glm-5-3-flash", "deepseek": "deepseek-v4-1-flash-1017"},
+    model_capabilities=catalog.capabilities,
+    # Vibe has no structured output over ACP: Hermes then asks for it in the prompt instead.
+    unsupported_response_formats=("json_object", "json_schema"),
+    classify_api_error=classify_api_error,
+    setup_reasoning_efforts=_setup_levels,
+    picker_catalog=lambda refresh=False: [row["id"] for row in catalog.rows(refresh=refresh)] or None,
+)
+register_provider(profile)
