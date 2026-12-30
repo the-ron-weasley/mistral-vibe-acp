@@ -36,6 +36,8 @@ def options():
 
 
 signed_in = "--signed-out" not in sys.argv
+if "--needs" in sys.argv:  # like Vibe, look for the sign-in once, at the start
+    signed_in = os.path.exists(sys.argv[sys.argv.index("--needs") + 1])
 session, mode, opened = f"session-{os.getpid()}", "accept-edits", {}
 
 

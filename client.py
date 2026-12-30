@@ -253,8 +253,11 @@ class VibeACPClient:
         except BaseException:
             self._discard_warm(warm)
             raise
-        self._release_warm(warm)
         signed_in = bool(answer.get("authenticated"))
+        if signed_in:
+            self._release_warm(warm)
+        else:  # it would not notice a later sign-in
+            self._discard_warm(warm)
         account.note(signed_in)
         return signed_in
 
@@ -400,7 +403,8 @@ class VibeACPClient:
         except VibeError as exc:
             # An error Vibe reported itself ended the turn properly. Anything else can leave the child in the
             # middle of a turn: never reuse it.
-            clean = exc.code is not None
+            # Vibe looks for the sign-in once, at its start: a signed-out child would stay signed out.
+            clean = exc.code is not None and exc.reason != "auth"
             raise
         finally:
             session_id = str(session.get("sessionId") or "")

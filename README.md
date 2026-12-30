@@ -4,7 +4,7 @@ One Hermes model call is one turn of Mistral's own `vibe-acp`, with one model ca
 Mistral. Hermes keeps its agent loop, tools, approvals (Smart Approvals included) and compaction, as with any provider.
 
 Built on [RaphaelRibes/mistral-vibe-acp](https://github.com/RaphaelRibes/mistral-vibe-acp) 0.3.1 (MIT), with the
-model catalogue from [Simperdy/hermes-vibe-acp](https://github.com/Simperdy/hermes-vibe-acp) and the stand-in for
+model catalogue from our earlier hermes-vibe-acp plugin and the stand-in for
 Mistral from [KlementXV/hermes-vibe-cli](https://github.com/KlementXV/hermes-vibe-cli) (both MIT). Needs no change to
 the Hermes core. Tested with Hermes 1.1.1 and Vibe 3.2.7 on Linux.
 

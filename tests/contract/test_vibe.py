@@ -5,6 +5,7 @@ Set VIBE_CONTRACT_BIN to a ``vibe-acp``. Run this after every Vibe update.
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -161,6 +162,16 @@ class VibeContract(unittest.TestCase):
         self.assertEqual(failure[0].reason, "timeout")
         time.sleep(0.5)
         self.assertEqual(self.server.cut, cut + 1)
+
+    def test_the_catalogue_needs_no_config_file(self):
+        with tempfile.TemporaryDirectory() as home:  # what a first sign-in leaves: no config.toml
+            done = subprocess.run(
+                [str(Path(BINARY).parent / "python"), "-c",
+                 "import vibe_catalog as c; p, _ = c._configured_provider(); print(p.name, p.api_base)"],
+                cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=60,
+                env={"PATH": os.environ["PATH"], "HOME": home, "VIBE_HOME": home, "MISTRAL_API_KEY": "contract-test-key",
+                     "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(done.stdout.split(), ["mistral", "https://api.mistral.ai/v1"], done.stderr[-500:])
 
     def test_no_conversation_is_left_on_disk(self):
         self.ask(lambda body: ([mistral.text("ok")], 0), content="remember-this-secret")

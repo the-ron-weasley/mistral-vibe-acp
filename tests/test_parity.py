@@ -155,6 +155,16 @@ class ParityTest(base.ClientTest):
         self.assertEqual(len(client._POOL), 1)
         self.assertIn(["session/delete", None, None], self.shown(acp=acp)["log"])
 
+    def test_a_new_sign_in_counts_at_once(self):
+        login = self.dir / "login"
+        acp = self.acp("--models", "--needs", str(login))
+        self.assertFalse(acp.sign_in_status())
+        with self.assertRaises(errors.VibeError):
+            self.shown(acp=acp)
+        login.touch()
+        self.assertTrue(acp.sign_in_status())
+        self.assertTrue(self.shown(acp=acp)["log"])
+
     def test_vibe_keeps_no_copy_of_the_conversation(self):
         acp = self.acp("--models")
         self.shown(acp=acp)

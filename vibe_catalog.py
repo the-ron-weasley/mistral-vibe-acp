@@ -82,18 +82,23 @@ def _configured_provider() -> tuple[Any, Any]:
     """Read the existing Vibe user config and resolve its declared credential."""
     from vibe.core.config import load_dotenv_values
     from vibe.core.config.models import ProviderConfig
+    from vibe.core.config.vibe_schema import DEFAULT_PROVIDERS
     from vibe.core.platform_auth._mistral import default_platform_credentials
 
     vibe_home = Path(os.environ.get("VIBE_HOME", "").strip() or (Path.home() / ".vibe"))
     # Match vibe-acp startup: explicit process values win, then VIBE_HOME/.env.
     load_dotenv_values(vibe_home / ".env")
-    with (vibe_home / "config.toml").open("rb") as handle:
-        raw = tomllib.load(handle)
-    providers = raw.get("providers")
+    try:
+        with (vibe_home / "config.toml").open("rb") as handle:
+            raw = tomllib.load(handle)
+    except FileNotFoundError:  # a first sign-in leaves none; Vibe then uses its defaults
+        raw = {}
+    providers = raw.get("providers", DEFAULT_PROVIDERS)
     if not isinstance(providers, list):
         raise RuntimeError("Vibe config has no providers list")
     provider_raw = next(
-        (item for item in providers if isinstance(item, dict) and item.get("name") == "mistral"),
+        (item for item in providers
+         if (item.get("name") if isinstance(item, dict) else getattr(item, "name", None)) == "mistral"),
         None,
     )
     if provider_raw is None:
