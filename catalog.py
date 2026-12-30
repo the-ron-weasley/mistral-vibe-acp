@@ -20,6 +20,7 @@ from .environment import child_env, vibe_binary
 
 logger = logging.getLogger(__name__)
 _FRESH_SECONDS = 300.0
+_RETRY_SECONDS = 30.0
 _LEVEL_NAMES = {"off": "none"}  # Vibe's word, Hermes' word
 
 _lock = threading.Lock()
@@ -105,6 +106,7 @@ def rows(*, refresh: bool = False) -> list[dict[str, Any]]:
             logger.info("vibe-acp: using the last known models: %s", exc)
             if not _rows:
                 _use(saved_rows())
+            _read_at = time.monotonic() - _FRESH_SECONDS + _RETRY_SECONDS
             return list(_rows)
         _use(found)
         _save(found)

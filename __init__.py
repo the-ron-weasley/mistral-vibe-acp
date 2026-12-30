@@ -53,6 +53,8 @@ class VibeACPProfile(ProviderProfile):
         catalog.forget()
 
     def get_model_context_length(self, model: str) -> int | None:
+        if not catalog.capabilities:
+            catalog.rows()  # the very first start: nothing on disk yet
         return catalog.capabilities.get(model, {}).get("context_window")
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:

@@ -89,6 +89,19 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(self.profile.setup_reasoning_efforts("mistral-large-4-0"), ("low", "medium", "high"))
         self.assertIsNone(self.profile.supported_reasoning_efforts("unknown"))
 
+    def test_window_is_known_on_the_very_first_start(self):
+        self.module.catalog._use([])
+        self.assertEqual(self.profile.get_model_context_length("mistral-large-4-0"), 400000)
+
+    def test_an_outage_is_not_asked_again_at_once(self):
+        os.environ["VIBE_ACP_BIN"] = fake_vibe(self.dir, {"ok": False}, 1)
+        self.module.catalog._use([])
+        with mock.patch.object(self.module.catalog, "saved_rows", return_value=[]), \
+                mock.patch.object(self.module.catalog, "_ask_vibe", side_effect=RuntimeError("down")) as ask:
+            for _ in range(3):
+                self.assertIsNone(self.profile.get_model_context_length("mistral-large-4-0"))
+        self.assertEqual(ask.call_count, 1)
+
     def test_no_key_reaches_the_bridge(self):
         self.profile.discover_models()
         self.assertNotIn("leak", Path(self.dir, "env").read_text())

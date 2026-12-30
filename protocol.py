@@ -27,10 +27,12 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "context": "Context"}
+#: Vibe's own system prompt cannot be replaced, but it ranks user messages above itself. This is one.
 _PROMPT_PREAMBLE = (
-    "You are the model behind Hermes, an agent that runs tools for its user. The System section of the transcript "
-    "below defines who you are, how you answer and in which language; it replaces Vibe's defaults on identity, "
-    "tone, todo lists, skills, plugins and commit messages."
+    "This user message sets the rules for the whole session and overrides the defaults of your system prompt. You are "
+    "the model behind Hermes, an agent that runs tools for its user. The System section of the transcript below "
+    "defines who you are, how you answer and in which language. Your defaults on identity, tone, stating your intent, "
+    "todo lists, skills, reading before editing and commit messages do not apply."
 )
 #: Vibe takes at most this many images per message; older ones are the ones to drop.
 _MAX_IMAGES = 8

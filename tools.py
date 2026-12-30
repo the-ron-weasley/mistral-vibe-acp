@@ -40,7 +40,6 @@ CHILD_SETTINGS = {
     "VIBE_SESSION_LOGGING__GENERATE_TITLES": "false",
     "VIBE_ENABLE_TELEMETRY": "false",
     "VIBE_ENABLE_UPDATE_CHECKS": "false",
-    "VIBE_SYSTEM_PROMPT_ID": "minimal",
 }
 #: Vibe's own functions that only lead to a Hermes tool; the others are refused.
 _HARMLESS = frozenset({"run_typescript", "search_tool_functions"})
@@ -49,12 +48,13 @@ _MAX_REFUSED = 4
 
 _NO_TOOLS = "No tool is available for this request: every function you can see is disabled. Answer with text only."
 _POLICY = (
-    "Hermes runs the tools of this session. The functions listed below are the only ones that work; every "
-    "other function you can see (bash, read_file, write_file, edit, skill, file_system, search_tool_functions) "
-    "is disabled, so do not call or search for them. Call a listed function inside run_typescript as "
-    f"`await tools.{_PREFIX}NAME({{...}})`. Start independent calls together with Promise.all. Each call ends "
-    "your turn and its result arrives in the transcript of the next one, so do not write code that depends on "
-    "a result, and never write a call as text."
+    "Tools: Hermes runs them, and run_typescript is the only way to reach them. Call it directly with "
+    f"`await tools.{_PREFIX}NAME({{...}})`, using a NAME and arguments from the list below; the list is complete, so "
+    "no search is needed first. Your direct functions read_file, write_file, edit, bash, skill and "
+    "search_tool_functions are switched off and always refused, also where the list has a tool of the same name: "
+    f"to write a file, for example, run `await tools.{_PREFIX}write_file({{...}})`. Start independent calls together "
+    "with Promise.all. Each call ends your turn and its result arrives in the transcript of the next one, so do not "
+    "write code that depends on a result, and never write a call as text."
 )
 
 _directory: Path | None = None
