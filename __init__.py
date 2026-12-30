@@ -109,11 +109,6 @@ class VibeACPProfile(ProviderProfile):
             windows=(AccountUsageWindow(label="Monthly Vibe budget", used_percent=float(used), reset_at=reset_at),),
             details=("Pay-as-you-go is on: usage past 100% is billed.",) if budget.get("payg_enabled") else ())
 
-    def account_usage_policy(self) -> dict[str, Any]:
-        return {"fetch_mode": "on_demand", "display_mode": "persistent", "precision": 1, "warn_used_percent": 80.0,
-                "danger_used_percent": 95.0, "show_in_status": True, "show_unavailable": True,
-                "summary_label": "Vibe monthly budget"}
-
 
 def _setup_levels(model: str) -> tuple[str, ...] | None:
     known = catalog.capabilities.get(model)

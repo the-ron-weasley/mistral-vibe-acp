@@ -132,6 +132,8 @@ class ProfileTest(unittest.TestCase):
         usage = self.profile.fetch_account_usage()
         self.assertEqual((usage.plan, usage.windows[0].used_percent, usage.windows[0].reset_at.year), ("Pro", 19.87, 2027))
         self.assertEqual(usage.details, ())
+        from agent.account_usage import declared_account_usage_policy
+        self.assertIsNone(declared_account_usage_policy("vibe-acp"))  # the app's ordinary chip, as for ChatGPT
 
     def test_nothing_of_the_old_approval_shortcut_is_left(self):
         source = "".join(path.read_text() for path in ROOT.glob("*.py"))

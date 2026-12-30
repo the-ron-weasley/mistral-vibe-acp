@@ -34,6 +34,7 @@ Linux only.
 
 ### Versions
 
+- **1.0.4** The allowance looks like that of every other provider in the model menu.
 - **1.0.3** Back to the context limit Vibe recommends (400,000 tokens for the 1M models).
 - **1.0.2** Raised that limit to the model's full window. Withdrawn: long conversations use up the allowance faster.
 - **1.0.1** A new sign-in counts at once; models and allowance also work before Vibe has written a `config.toml`.
