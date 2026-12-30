@@ -151,6 +151,7 @@ class VibeContract(unittest.TestCase):
         reader = threading.Thread(target=read)
         reader.start()
         while not self.server.completions:
+            self.assertTrue(reader.is_alive(), failure)
             time.sleep(0.05)
         time.sleep(0.5)
         started = time.monotonic()
